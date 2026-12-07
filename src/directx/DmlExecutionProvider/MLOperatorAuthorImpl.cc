@@ -15,6 +15,8 @@
 #include "DmlExecutionProvider/MLOperatorAuthorImpl.h"
 #include "OperatorAuthorHelper/MLOperatorAuthorPrivate.h"
 
+#include "dml_bucketized_buffer_allocator.h"
+
 namespace dml_ep {
 
     // Helper functions to handle both TypeProto* and OrtTypeInfo* polymorphically
@@ -1799,8 +1801,9 @@ namespace dml_ep {
         {
             if (isDataInterface)
             {
-                // We assume that all data handles derive from IUnknown as their first base.
-                m_dataInterface = static_cast<IUnknown*>(m_impl->MutableDataRaw());
+                // The data pointer of a GPU tensor is an address inside an allocator handle, not the
+                // allocation object itself.
+                m_dataInterface = DmlBucketizedBufferAllocator::GetAllocationFromData(m_impl->MutableDataRaw(), m_impl->SizeInBytes());
 
                 if (m_dataInterface)
                 {

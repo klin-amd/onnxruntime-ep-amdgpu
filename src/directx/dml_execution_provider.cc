@@ -107,6 +107,51 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
         }
     }
 
+    ID3D12Resource* PluginDmlExecutionProviderImpl::DecodeTensorResource(
+        const OrtValue* tensor,
+        uint64_t* pooledResourceId) const noexcept
+    {
+        ORT_TRY
+        {
+            if (pooledResourceId) {
+                *pooledResourceId = 0;
+            }
+
+            void* data = nullptr;
+            size_t sizeInBytes = 0;
+            OrtStatus* status = ort_api.GetTensorMutableData(const_cast<OrtValue*>(tensor), &data);
+            if (!status) {
+                status = ort_api.GetTensorSizeInBytes(tensor, &sizeInBytes);
+            }
+            if (status) {
+                ort_api.ReleaseStatus(status);
+                return nullptr;
+            }
+
+            // A host-accessible tensor has a mapped CPU pointer and no pooled resource id.
+            if (m_hostAccessibleAllocator) {
+                if (ID3D12Resource* res = m_hostAccessibleAllocator->TryGetResource(data)) {
+                    return res;
+                }
+            }
+
+            Microsoft::WRL::ComPtr<PluginDmlAllocationInfo> allocInfo =
+                DmlBucketizedBufferAllocator::GetAllocationFromData(data, sizeInBytes);
+            if (!allocInfo) {
+                return nullptr;
+            }
+
+            if (pooledResourceId) {
+                *pooledResourceId = allocInfo->GetPooledResourceId();
+            }
+            return allocInfo->GetResource();
+        }
+        ORT_CATCH_GENERIC
+        {
+            return nullptr;
+        }
+    }
+
     PluginDmlExecutionProviderImpl::PluginDmlExecutionProviderImpl(
         IDMLDevice* dmlDevice,
         ID3D12Device* d3d12Device,
@@ -1089,9 +1134,8 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
         return m_internalRegInfoMap;
     }
 
-    // Get the allocation object (IUnknown*) from a data pointer
-    // This is ABI-safe because both sides use the same allocator instance - no struct crossing
-    IUnknown* PluginDmlExecutionProviderImpl::GetAllocationFromDataPointer(void* data_ptr) const
+    // Get the allocation object (IUnknown*) of the tensor ORT stores at a data pointer
+    IUnknown* PluginDmlExecutionProviderImpl::GetAllocationFromDataPointer(void* data_ptr, size_t size_in_bytes) const
     {
         if (!data_ptr || !m_allocator) {
             return nullptr;
@@ -1105,17 +1149,16 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
             }
         }
 
-        // Use the allocator's DecodeDataHandle to get the PluginDmlAllocationInfo
-        // This is safe because we're using the same allocator instance, not crossing DLL boundaries
-        const PluginDmlAllocationInfo* alloc_info = m_allocator->DecodeDataHandle(data_ptr);
-        if (!alloc_info) {
+        // The data pointer is an address inside an allocator handle, not the allocation object.
+        ORT_TRY
+        {
+            // Caller owns the reference
+            return DmlBucketizedBufferAllocator::GetAllocationFromData(data_ptr, size_in_bytes).Detach();
+        }
+        ORT_CATCH_GENERIC
+        {
             return nullptr;
         }
-
-        // PluginDmlAllocationInfo inherits from IUnknown, so we can QueryInterface safely
-        IUnknown* allocation = const_cast<PluginDmlAllocationInfo*>(alloc_info);
-        allocation->AddRef();  // Caller owns the reference
-        return allocation;
     }
 
     std::shared_ptr<OrtAllocator> PluginDmlExecutionProviderImpl::GetGpuAllocator()

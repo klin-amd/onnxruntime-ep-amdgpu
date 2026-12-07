@@ -178,6 +178,12 @@ namespace dml_ep {
 
         STDMETHOD_(ID3D12Resource*, DecodeResource)(void* allocation) const noexcept final;
 
+        // Returns the D3D12 resource of a GPU tensor that ORT passed to a kernel, or null. ORT's data
+        // pointer for such a tensor is an address inside an allocator handle, so it cannot be given to
+        // DecodeResource. The resource is not AddRef'd; it lives as long as the tensor does.
+        // pooledResourceId receives the id of the pooled resource, or 0 when there is none.
+        ID3D12Resource* DecodeTensorResource(const OrtValue* tensor, uint64_t* pooledResourceId = nullptr) const noexcept;
+
         // Reserve a persistent (never-recycled) descriptor range from the recorder's
         // shared descriptor pool, for command-list reuse. Returns the shared heap plus the
         // range's CPU/GPU handle starts. Because the range lives in the heap the recorder's
@@ -219,9 +225,9 @@ namespace dml_ep {
         std::shared_ptr<const InternalRegistrationInfoMap>
         GetInternalRegistrationInfoMap() const;
 
-        // Get the allocation object (IUnknown*) from a data pointer
-        // This is ABI-safe because both sides use the same allocator instance
-        IUnknown* GetAllocationFromDataPointer(void* data_ptr) const;
+        // Get the allocation object (IUnknown*) of the tensor ORT stores at a data pointer.
+        // size_in_bytes is the byte size of that tensor. The caller owns the returned reference.
+        IUnknown* GetAllocationFromDataPointer(void* data_ptr, size_t size_in_bytes) const;
 
         void IncreasePartitionKernelPrefixVal() const
         {

@@ -395,7 +395,11 @@ AbiSafeTensor::AbiSafeTensor(
     // For GPU tensors, eagerly resolve the ABI data interface (ID3D12Resource*).
     // Mirrors ORT's TensorWrapper constructor which calls TranslateAllocationDataToAbi once.
     if (!cached_is_cpu_ && cached_data_ && execution_provider_) {
-        IUnknown* allocation = execution_provider_->GetAllocationFromDataPointer(cached_data_);
+        size_t size_in_bytes = 0;
+        status = ort_api_->GetTensorSizeInBytes(ort_value_, &size_in_bytes);
+        if (status) { ort_api_->ReleaseStatus(status); return; }
+
+        IUnknown* allocation = execution_provider_->GetAllocationFromDataPointer(cached_data_, size_in_bytes);
         if (allocation) {
             IUnknown* abi_interface = nullptr;
             execution_provider_->GetABIDataInterface(is_internal_operator_, allocation, &abi_interface);
@@ -889,22 +893,36 @@ HRESULT AbiSafeKernelContext::AllocateTemporaryData(size_t size, IUnknown** data
     }
 
     // Allocate memory
-    void* allocated_memory = nullptr;
-    status = ort_api_->AllocatorAlloc(allocator, size, &allocated_memory);
-    ort_api_->ReleaseAllocator(allocator);
+    void* handle = nullptr;
+    status = ort_api_->AllocatorAlloc(allocator, size, &handle);
 
     if (status) {
+        ort_api_->ReleaseAllocator(allocator);
         ort_api_->ReleaseStatus(status);
         return E_FAIL;
     }
 
-    if (!allocated_memory) {
+    if (!handle) {
+        ort_api_->ReleaseAllocator(allocator);
         return E_OUTOFMEMORY;
     }
 
-    // DirectML operators expect raw memory pointers cast to IUnknown*
-    // This matches the existing behavior in the DML codebase
-    *data = reinterpret_cast<IUnknown*>(allocated_memory);
+    // The allocator returns a handle. DirectML operators expect the allocation object behind it,
+    // which stays alive after the handle is freed.
+    Microsoft::WRL::ComPtr<PluginDmlAllocationInfo> allocation;
+    try {
+        allocation = DmlBucketizedBufferAllocator::GetAllocationFromData(handle, std::max<size_t>(1, size));
+    } catch (...) {
+    }
+
+    DML_EP_RELEASE_IGNORED_STATUS(*ort_api_, ort_api_->AllocatorFree(allocator, handle));
+    ort_api_->ReleaseAllocator(allocator);
+
+    if (!allocation) {
+        return E_OUTOFMEMORY;
+    }
+
+    *data = allocation.Detach();
 
     return S_OK;
 }

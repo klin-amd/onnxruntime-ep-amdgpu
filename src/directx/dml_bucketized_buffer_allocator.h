@@ -43,6 +43,22 @@ public:
     void* AllocImpl(size_t size, AllocatorRoundingMode roundingMode);
     void FreeImpl(void* p);
 
+    // What OrtAllocator::Alloc and OrtAllocator::Free hand to ORT. ORT treats the result of Alloc as byte
+    // addressable: with memory patterns it allocates one block per run and gives each tensor
+    // "block + offset" as its data pointer. A handle is therefore the base of an address range of the
+    // requested size, not an allocation object, and the range is reserved but never committed. The GPU
+    // allocation of a tensor is looked up from its data pointer with GetAllocationFromData.
+    void* AllocHandle(size_t size);
+    void FreeHandle(void* handle);
+
+    // Returns the GPU allocation of the tensor ORT stores at data, creating it when the tensor is first
+    // used. sizeInBytes must be the byte size of that tensor: an allocation that overlaps these bytes with
+    // a different extent belongs to a tensor ORT no longer uses and is released. Returns null when data
+    // does not point into a handle of any DmlBucketizedBufferAllocator.
+    static Microsoft::WRL::ComPtr<PluginDmlAllocationInfo> GetAllocationFromData(const void* data, size_t sizeInBytes);
+
+    // Returns the allocator whose handle contains data, or null.
+    static DmlBucketizedBufferAllocator* GetOwnerFromData(const void* data);
 
 private:
     static const uint32_t c_minResourceSizeExponent = 16; // 2^16 = 64KB
