@@ -7,7 +7,6 @@
 
 #include <map>
 #include <mutex>
-#include <unordered_map>
 
 namespace dml_ep {
 
@@ -22,7 +21,6 @@ struct TensorAllocation {
 // One live handle, see DmlBucketizedBufferAllocator::AllocHandle.
 struct HandleRange {
     size_t size = 0;
-    size_t reservedSize = 0;
     DmlBucketizedBufferAllocator* owner = nullptr;
     AllocatorRoundingMode roundingMode = AllocatorRoundingMode::Disabled;
     std::map<size_t, TensorAllocation> tensors;  // keyed by offset from the base of the range
@@ -33,7 +31,6 @@ struct HandleRange {
 struct HandleRegistry {
     std::mutex mutex;
     std::map<uintptr_t, HandleRange> ranges;  // keyed by the base address of the range
-    std::unordered_map<size_t, std::vector<void*>> freeAddressRanges;  // released ranges, keyed by reserved size
 };
 
 HandleRegistry& GetHandleRegistry() {
@@ -213,28 +210,17 @@ void* DmlBucketizedBufferAllocator::AllocHandle(size_t size) {
     // A zero byte request still gets a handle of its own, as it does from AllocImpl
     size = std::max<size_t>(1, size);
 
-    // Reserving a bucket size lets the address range of a freed handle serve the next handle of that bucket
-    const size_t reservedSize = gsl::narrow<size_t>(GetBucketSizeFromIndex(GetBucketIndexFromSize(size)));
-
     HandleRegistry& registry = GetHandleRegistry();
     std::lock_guard<std::mutex> lock(registry.mutex);
 
-    void* base = nullptr;
-    std::vector<void*>& freeAddressRanges = registry.freeAddressRanges[reservedSize];
-    if (!freeAddressRanges.empty()) {
-        base = freeAddressRanges.back();
-        freeAddressRanges.pop_back();
-    } else {
-        // Address space only. Nothing reads or writes through a handle, and an access faults.
-        base = VirtualAlloc(nullptr, reservedSize, MEM_RESERVE, PAGE_NOACCESS);
-        if (base == nullptr) {
-            return nullptr;
-        }
+    // Address space only. Nothing reads or writes through a handle, and an access faults.
+    void* base = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
+    if (base == nullptr) {
+        return nullptr;
     }
 
     HandleRange range;
     range.size = size;
-    range.reservedSize = reservedSize;
     range.owner = this;
     range.roundingMode = m_defaultRoundingMode;
     registry.ranges.emplace(reinterpret_cast<uintptr_t>(base), std::move(range));
@@ -257,8 +243,10 @@ void DmlBucketizedBufferAllocator::FreeHandle(void* handle) {
 
     // Erasing the range releases the allocations of its tensors. As with FreeImpl, an allocation returns
     // to the pool once its last reference is gone.
-    registry.freeAddressRanges[range->second.reservedSize].push_back(handle);
     registry.ranges.erase(range);
+
+    // Released under the lock, after the erase: the OS can give this address to the next handle.
+    VirtualFree(handle, 0, MEM_RELEASE);
 }
 
 /*static*/ Microsoft::WRL::ComPtr<PluginDmlAllocationInfo> DmlBucketizedBufferAllocator::GetAllocationFromData(
